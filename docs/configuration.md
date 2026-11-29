@@ -73,11 +73,14 @@ metadata:
 spec:
   providerRef: local-secrets
   path: reporting-password        # file: file name; openbao: KV path; env: variable name
+  maxAge: 90d                     # optional, openbao-kv-v2 only: rotate when the secret is older
   lifecycle:
     generator:                    # optional, only for newly generated passwords
       length: 40                  # 16 to 1024, default 32
       alphabet: alphanumeric      # or alphanumeric-symbol-safe
 ```
+
+`maxAge` is a duration: a positive integer followed by `s`, `m`, `h` or `d` (`45s`, `30m`, `12h`, `90d`); anything else (including a bare number) is a configuration error (exit code 12) with file and line. It is only allowed for providers that report a trustworthy creation time of the current secret version – today `openbao-kv-v2`. For `file` and `env` it is a configuration error (file modification times are not trusted). The credential must be used in at least one resource's `spec.credentials`, and none of those resources may use `passwordPolicy: set-on-create`. Semantics and recovery: [Concepts – Password age and rotation](concepts.md#password-age-and-rotation).
 
 ### Resources
 
@@ -102,6 +105,8 @@ spec:
 | `set-on-create` | Set only on creation, never touch it afterwards. |
 
 In all three cases: if the secret is missing in the provider, `apply` generates a new one and sets it on the user.
+
+If the credential has `maxAge` and its current version is older, `plan`/`drift` show `ROTATE_SECRET` on the credential (reason e.g. `age 120d exceeds maxAge 90d`) plus `SET_PASSWORD` on every existing user of it; `apply` performs both.
 
 ### ReconciliationPolicy – mode, scope, exclusions per target
 
@@ -157,6 +162,8 @@ profile: standard            # standard | development
 requireTls: false            # true: refuse targets without TLS or without certificate verification
 ```
 
+`allowPasswordReset`: with `false`, every `SET_PASSWORD` becomes `BLOCKED` (status `denied`). This includes rotation by `maxAge`: `ROTATE_SECRET` and its `SET_PASSWORD` operations are `BLOCKED` as well, and the secret is not changed – rotating a secret without setting it on the users would only lock them out.
+
 `allowPrivilegedGrants`: the configuration may not grant more permissions than the operator permits. Without this approval, declared resources that would grant privileged permissions become `BLOCKED` (exit code 11 for `apply`; the remaining operations run). Each adapter defines what counts as privileged (e.g. membership in superuser or `pg_*` roles, `CREATE USER`, `SUPER`, `ACCESS MANAGEMENT`, `+@admin`, group `admin`); the lists are in the respective [adapter documentation](adapters/). Protected system objects, Ordivus's own admin login and its roles stay untouchable even with `true`.
 
 `requireTls`: the adapter defines what counts as insecure (plain text, TLS off, no certificate or hostname verification; for PostgreSQL and MySQL everything except `verify-full`). With `true`, the run aborts before the first connection with exit code 11; with `false`, there is a warning on stderr and `"insecureTransport": true` on the target in the report.
@@ -193,8 +200,10 @@ The HTTP adapters (OpenBao, ClickHouse, ArcadeDB, RabbitMQ, Keycloak, Grafana) a
 ordivus drift -f ./config --format json | grep '"type": *"report"' > report.json
 ```
 
-Operations on non-modifiable or protected objects carry `"manageable": false` or `"system": true`. Passwords appear only as `CREATE_SECRET` and `SET_PASSWORD` (value always `<redacted>`), never among the changes of a `CREATE`. If a credential provider cannot determine the state of a secret, or if a secret is empty, the reason is given as `reason` on the credential operation (`UNKNOWN`, or `BLOCKED` if only manual intervention helps); an empty secret is never set as a password. All text in the report and in the logs is checked against the secrets read during the run and replaced (`<redacted>`).
+Operations on non-modifiable or protected objects carry `"manageable": false` or `"system": true`. Passwords appear only as `CREATE_SECRET`, `ROTATE_SECRET` and `SET_PASSWORD` (value always `<redacted>`), never among the changes of a `CREATE`. If a credential provider cannot determine the state of a secret, or if a secret is empty, the reason is given as `reason` on the credential operation (`UNKNOWN`, or `BLOCKED` if only manual intervention helps); an empty secret is never set as a password. All text in the report and in the logs is checked against the secrets read during the run and replaced (`<redacted>`).
 
 Report schema version `1.1` added the top-level lists `rules` (per configured rule and target: `status` `complete` or `incomplete`, `violations` count, `reason` if incomplete) and `violations` (`rule`, `target`, `kind`, `id`, `severity`, `message`) plus `summary.violations`; both lists are empty without a `Rules` document. Fields of `1.0` are unchanged.
+
+Schema version `1.2` added the action `ROTATE_SECRET` (counted in `summary.actions` and `actionableDrift`) and the top-level list `credentials`: one entry per credential with `maxAge` that was looked at in the run, with `credential`, `maxAge`, `ageDays` (whole days of the current version at the first look in this run, `null` if unknown) and `status` (`ok`, `expired`, `unknown`, `absent` or `conflict`). No secret values, no versions. The human format prints the same as `credential <name>: age <n>d, maxAge <d> (<status>)`.
 
 With `--output FILE`, the report goes to a file (newly created with permissions `0600`; a symlink as the destination is rejected). Ordivus overwrites an existing file only if it is a regular file owned by the calling user; it then also gets `0600`. If writing fails, the error appears on stderr and the run's exit code is preserved (e.g. 14 after a partial `apply`); only an otherwise successful run then exits with 1. Ordivus does not store reports itself; recording them is up to the calling system (CI artifact, log collection).

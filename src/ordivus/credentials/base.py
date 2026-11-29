@@ -6,6 +6,7 @@ Ein Provider wird aus ``CredentialProvider.spec`` gebaut. ``ref`` ist jeweils di
 
 import secrets
 import string
+from datetime import datetime
 
 from ordivus.adapters.base import Secret
 
@@ -18,13 +19,17 @@ MIN_LENGTH = 16
 
 
 class State(str):
-    """Zustand mit Begründung; vergleicht wie der Status-String (``State(UNKNOWN, "x") == UNKNOWN``)."""
+    """Zustand mit Begründung; vergleicht wie der Status-String (``State(UNKNOWN, "x") == UNKNOWN``).
+
+    ``version``/``created``: aktuelle Version und deren Erstellzeit (aware datetime), nur bei Providern mit
+    ``reports_age``; ``created`` None = Alter nicht belegt.
+    """
 
     reason: str
 
-    def __new__(cls, status: str, reason: str = ""):
+    def __new__(cls, status: str, reason: str = "", version: int | None = None, created: datetime | None = None):
         state = super().__new__(cls, status)
-        state.reason = reason
+        state.reason, state.version, state.created = reason, version, created
         return state
 
 
@@ -35,6 +40,7 @@ class CredentialError(Exception):
 class CredentialProvider:
     type: str
     development_only = False
+    reports_age = False  # liefert eine vertrauenswürdige Erstellzeit der aktuellen Version (Voraussetzung für maxAge)
 
     def __init__(self, spec: dict):
         self.spec = spec
@@ -59,6 +65,10 @@ class CredentialProvider:
     def create_if_absent(self, ref: dict, value: Secret) -> Secret:
         """Schreibt ``value`` nur, wenn nichts existiert; liefert den gültigen (ggf. fremden) Wert."""
         raise CredentialError(f"provider {self.type!r} is read-only")
+
+    def rotate(self, ref: dict, value: Secret, version: int) -> bool:
+        """Schreibt ``value`` als neue Version, nur wenn ``version`` noch aktuell ist (CAS); False = verloren."""
+        raise CredentialError(f"provider {self.type!r} does not support rotation")
 
 
 def generate(length: int = 32, alphabet: str = "alphanumeric") -> Secret:

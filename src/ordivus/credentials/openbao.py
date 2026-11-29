@@ -4,6 +4,7 @@ Ein Credential pro KV-v2-Pfad (F-04), Feld fest ``password``. Getrennt vom Polic
 (``ordivus.adapters.openbao``): eigene Konfiguration, eigene Identität.
 """
 
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,8 +32,17 @@ def _segments_ok(path: str) -> bool:
     return not any(part in ("", ".", "..") for part in path.strip("/").split("/"))
 
 
+def _created(version: dict) -> datetime | None:
+    try:
+        created = datetime.fromisoformat(version["created_time"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return created if created.tzinfo else None  # ohne Zeitzone nicht vergleichbar: Alter unbekannt
+
+
 class OpenBaoKV2Provider(CredentialProvider):
     type = "openbao-kv-v2"
+    reports_age = True
 
     def __init__(self, spec):
         super().__init__(spec)
@@ -116,7 +126,7 @@ class OpenBaoKV2Provider(CredentialProvider):
             meta = body.get("data") or {}
             version = (meta.get("versions") or {}).get(str(meta.get("current_version")))
             if version and not version.get("destroyed") and not version.get("deletion_time"):
-                return PRESENT
+                return State(PRESENT, version=meta["current_version"], created=_created(version))
             # Metadaten ohne lesbare aktuelle Version: cas=0 schlüge fehl, Wert ist weg → manuell klären.
             return State(CONFLICT, "current version deleted or destroyed; restore or remove the path manually")
         if status != 404:  # 403, 5xx, alles andere: kein Beweis für "fehlt"
@@ -146,13 +156,21 @@ class OpenBaoKV2Provider(CredentialProvider):
             raise CredentialError(f"credential {ref['path']!r} has no string field {FIELD!r}")
         return Secret(value)
 
-    def create_if_absent(self, ref, value):
-        body = {"options": {"cas": 0}, "data": {FIELD: value.reveal()}}
+    def _write(self, ref, value, cas: int, what: str) -> bool:
+        """KV-v2-Write mit CAS; False, wenn eine andere Version inzwischen aktuell ist."""
+        body = {"options": {"cas": cas}, "data": {FIELD: value.reveal()}}
         try:
             status, data = self._call("POST", self._path(ref, "data"), body)
             if status == 400 and "check-and-set" in " ".join(str(e) for e in data.get("errors", [])):
-                return self.read(ref)  # konkurrierender Lauf war schneller: dessen Wert gilt, nie überschreiben
-            openbao_http.check(status, data, f"create {ref['path']!r}")
+                return False
+            openbao_http.check(status, data, f"{what} {ref['path']!r}")
         except AdapterError as e:
             raise CredentialError(str(e)) from None
-        return value
+        return True
+
+    def create_if_absent(self, ref, value):
+        # konkurrierender Lauf war schneller: dessen Wert gilt, nie überschreiben
+        return value if self._write(ref, value, 0, "create") else self.read(ref)
+
+    def rotate(self, ref, value, version):
+        return self._write(ref, value, version, "rotate")

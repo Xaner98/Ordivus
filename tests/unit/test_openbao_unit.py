@@ -157,3 +157,26 @@ def test_transport_error_names_the_reason_without_token(monkeypatch):
     with pytest.raises(TransientError, match="URLError: .*certificate verify failed: self-signed") as e:
         openbao_http.request("https://bao.example", "GET", "sys/health", token="s.SECRET-TOKEN")
     assert "SECRET" not in str(e.value)
+
+
+@pytest.mark.parametrize("created, expected", [
+    ("2026-11-30T10:00:00.123456789Z", "2026-11-30 10:00:00.123456+00:00"),  # OpenBao liefert Nanosekunden
+    ("2026-11-30T10:00:00", None), ("garbage", None), (None, None)])
+def test_state_carries_version_and_creation_time(tmp_path, monkeypatch, created, expected):
+    meta = {"data": {"current_version": 4, "versions": {"4": {"deletion_time": "", "destroyed": False,
+                                                              **({"created_time": created} if created else {})}}}}
+    p, fake = provider(tmp_path, {("GET", META): (200, meta)})
+    monkeypatch.setattr(openbao_http, "request", fake)
+    state = p.state(REF)
+    assert state == PRESENT and state.version == 4 and str(state.created) == str(expected)
+
+
+def test_rotate_uses_cas_on_observed_version(tmp_path, monkeypatch):
+    calls = []
+    p, fake = provider(tmp_path, {("POST", DATA): (200, {"data": {"version": 5}})}, calls)
+    monkeypatch.setattr(openbao_http, "request", fake)
+    assert p.rotate(REF, Secret("new"), 4) is True
+    assert calls == [("POST", DATA, {"options": {"cas": 4}, "data": {"password": "new"}})]
+    p, fake = provider(tmp_path, {("POST", DATA): (400, {"errors": ["check-and-set parameter did not match"]})})
+    monkeypatch.setattr(openbao_http, "request", fake)
+    assert p.rotate(REF, Secret("new"), 4) is False  # verloren: nie den fremden Wert überschreiben

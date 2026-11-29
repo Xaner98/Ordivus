@@ -80,6 +80,22 @@ Only `apply` writes (`plan`/`drift` do not even generate a value). Writes use
 version yet. On a CAS conflict (a parallel run was faster), Ordivus reads the
 existing value and uses it – an existing secret is **never** overwritten.
 
+## Password age and rotation (`maxAge`)
+
+```yaml
+kind: Credential
+metadata:
+  name: reporting-password
+spec:
+  providerRef: central-openbao
+  path: tenants/acme/reporting
+  maxAge: 90d
+```
+
+The age is `created_time` of the `current_version` in `GET <mount>/metadata/<path>` – the same request that determines the state; Ordivus stores nothing itself. If the metadata cannot be read or has no valid creation time, the age is `unknown` and nothing is rotated. Writing a new value through other means (UI, CLI) creates a new version and so resets the age.
+
+Rotation in `apply` writes `POST <mount>/data/<path>` with `options.cas` set to the version read during planning. If the path has a newer version by then, OpenBao rejects the write, the rotation is reported as `conflict` and no password is set on a target. Older versions remain in the KV history (subject to `max_versions` of the mount or path); Ordivus never deletes versions. See [Concepts – Password age and rotation](../concepts.md#password-age-and-rotation) for the order of operations and recovery.
+
 ## Required OpenBao policies
 
 Read-only identity (`plan`/`drift`; `passwordPolicy: verify` needs the value):
@@ -89,12 +105,14 @@ path "secret/metadata/tenants/acme/*" { capabilities = ["read"] }
 path "secret/data/tenants/acme/*"     { capabilities = ["read"] }
 ```
 
-Apply identity (additionally create; no `update`, no `delete` needed):
+Apply identity (additionally create; no `delete` needed):
 
 ```hcl
 path "secret/metadata/tenants/acme/*" { capabilities = ["read"] }
 path "secret/data/tenants/acme/*"     { capabilities = ["read", "create"] }
 ```
+
+For rotation (`maxAge`), the apply identity additionally needs `update` on `secret/data/...`, because it writes a new version of an existing secret.
 
 `sys/capabilities-self` is allowed by the built-in `default` policy; if you issue tokens without
 `default`, you must add `path "sys/capabilities-self" { capabilities = ["update"] }` –

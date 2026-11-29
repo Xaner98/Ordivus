@@ -120,7 +120,7 @@ def test_violations_in_plan_drift_and_apply_without_exit_change(cfg, fake, fake_
         rep = engine.run(mode, config.load(path))
         # apply: ausgewertet wird der Zustand vor den Änderungen ("new" existiert da noch nicht)
         assert [v["id"] for v in rep["violations"]] == ["undeclared"], mode
-        assert rep["schemaVersion"] == "1.1" and rep["summary"]["violations"] == 1
+        assert rep["schemaVersion"] == "1.2" and rep["summary"]["violations"] == 1
     assert main(["drift", "-f", str(path)]) == ExitCode.OK
     assert "VIOLATION [high] fake.bad-item FakeItem/undeclared: item is bad" in capsys.readouterr().out
     assert main(["drift", "-f", str(path), "--fail-on", "violations"]) == ExitCode.DRIFT

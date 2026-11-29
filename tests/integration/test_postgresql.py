@@ -3,11 +3,12 @@
 import json
 import os
 import secrets
+import time
 import uuid
 
 import pytest
 
-from ordivus import adapters
+from ordivus import adapters, openbao_http
 from ordivus.adapters.base import CREATE, Op, PermanentError, Resource, Secret, TransientError
 from ordivus.adapters.postgresql import PostgreSQLAdapter
 from ordivus.cli import main
@@ -556,3 +557,57 @@ def test_rules_detect_privileged_logins_and_table_writes(pg):
     assert {r["status"] for r in rep["rules"]} == {"complete"} and report.exit_code(rep) == 0
     assert main(["drift", "-f", str(path), "--fail-on", "violations"]) == 10
     assert {o["action"] for o in rep["operations"]} == {"UNMANAGED"}  # nichts deklariert: Regeln ändern keine Ops
+
+
+BAO = f"http://{HOST}:18200"
+BAO_ROOT = os.environ.get("ORDIVUS_TEST_OPENBAO_TOKEN", "ordivus-it-root")
+
+
+def test_rotation_by_max_age_from_openbao_metadata(pg):
+    """maxAge aus KV-v2-Metadaten: drift meldet, apply rotiert nur mit Freigabe, Folgeplan ist NOOP."""
+    status, _ = openbao_http.request(BAO, "GET", "sys/health", None)
+    assert status == 200, f"OpenBao not ready at {BAO}"
+    p, kv = pg.p, f"it/{pg.p}rot"
+    (pg.tmp / "bao-token").write_text(BAO_ROOT)
+    path = pg.cfg(
+        doc("CredentialProvider", "bao", type="openbao-kv-v2", endpoint=BAO,
+            auth={"method": "token", "tokenFile": str(pg.tmp / "bao-token")}),
+        doc("Credential", "app-pw", providerRef="bao", path=kv, maxAge="4s"),
+        doc("DatabaseUser", "app", name=p + "app", credentials={"credentialRef": "app-pw"}))
+    dev = {"profile": "development"}  # http:// zum Test-OpenBao
+
+    def secret():
+        body = openbao_http.request(BAO, "GET", f"secret/data/{kv}", BAO_ROOT)[1]["data"]
+        return body["data"]["password"], body["metadata"]["version"]
+
+    def login(password):
+        with connect(p + "app", password) as conn:
+            return conn.execute("SELECT current_user").fetchone()[0] == p + "app"
+
+    try:
+        assert report.exit_code(run(path, "apply", **dev)) == 0
+        old, version = secret()
+        assert version == 1 and login(old)
+        time.sleep(5)
+        drift = run(path, "drift", **dev)
+        assert {("Credential", "app-pw", "ROTATE_SECRET"), ("DatabaseUser", p + "app", "SET_PASSWORD")} <= \
+            actions(drift)
+        assert report.exit_code(drift, "actionable") == 10
+        assert drift["credentials"][0]["status"] == "expired" and drift["credentials"][0]["maxAge"] == "4s"
+        assert secret() == (old, 1)
+
+        denied = run(path, "apply", **dev, allowPasswordReset=False)
+        assert ("Credential", "app-pw", "BLOCKED") in actions(denied) and report.exit_code(denied) == 11
+        assert secret() == (old, 1) and login(old)
+
+        rotated = run(path, "apply", **dev)
+        assert report.exit_code(rotated) == 0, rotated["operations"]
+        new, version = secret()
+        assert version == 2 and new != old and login(new)
+        with pytest.raises(psycopg.OperationalError):
+            login(old)
+        assert old not in json.dumps(rotated) and new not in json.dumps(rotated)
+        after = run(path, "plan", **dev)
+        assert [o for o in after["operations"] if o["action"] != "NOOP"] == []
+    finally:
+        openbao_http.request(BAO, "DELETE", f"secret/metadata/{kv}", BAO_ROOT)

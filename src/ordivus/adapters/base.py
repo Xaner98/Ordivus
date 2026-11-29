@@ -50,6 +50,7 @@ API_VERSION = 1  # adapter contract version implemented by this engine
 # Operation actions. Mutating ones are passed to Adapter.apply; the rest are report-only.
 CREATE, UPDATE, DELETE, SET_PASSWORD = "CREATE", "UPDATE", "DELETE", "SET_PASSWORD"
 CREATE_SECRET = "CREATE_SECRET"  # executed by the engine against the credential provider
+ROTATE_SECRET = "ROTATE_SECRET"  # engine: new secret version (maxAge exceeded), then SET_PASSWORD on each user
 NOOP, UNMANAGED, UNDESIRABLE, IGNORE, UNKNOWN, BLOCKED = (
     "NOOP", "UNMANAGED", "UNDESIRABLE", "IGNORE", "UNKNOWN", "BLOCKED")
 

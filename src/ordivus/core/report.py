@@ -11,6 +11,7 @@ from ordivus.adapters.base import (
     DELETE,
     IGNORE,
     NOOP,
+    ROTATE_SECRET,
     SET_PASSWORD,
     UNDESIRABLE,
     UNKNOWN,
@@ -19,10 +20,10 @@ from ordivus.adapters.base import (
     Op,
 )
 
-SCHEMA_VERSION = "1.1"  # 1.1: rules, violations, summary.violations
-ACTIONS = (NOOP, CREATE_SECRET, CREATE, UPDATE, SET_PASSWORD, DELETE, UNMANAGED, UNDESIRABLE, IGNORE,
+SCHEMA_VERSION = "1.2"  # 1.1: rules, violations, summary.violations; 1.2: ROTATE_SECRET, credentials
+ACTIONS = (NOOP, CREATE_SECRET, ROTATE_SECRET, CREATE, UPDATE, SET_PASSWORD, DELETE, UNMANAGED, UNDESIRABLE, IGNORE,
            UNKNOWN, BLOCKED)
-ACTIONABLE = (CREATE_SECRET, CREATE, UPDATE, SET_PASSWORD, DELETE)
+ACTIONABLE = (CREATE_SECRET, ROTATE_SECRET, CREATE, UPDATE, SET_PASSWORD, DELETE)
 REDACTED = "<redacted>"
 
 
@@ -30,7 +31,7 @@ def _op(op: Op) -> dict:
     changes = {f: {"old": old, "new": new} for f, (old, new) in op.changes.items()}
     if op.action == CREATE and op.desired:
         changes = {f: {"old": None, "new": v} for f, v in sorted(op.desired.attrs.items())}
-    if op.action == SET_PASSWORD:  # Passwörter nur über SET_PASSWORD/CREATE_SECRET sichtbar, nie bei CREATE
+    if op.action in (SET_PASSWORD, ROTATE_SECRET):  # Passwörter nur hier/CREATE_SECRET sichtbar, nie bei CREATE
         changes["password"] = {"old": REDACTED, "new": REDACTED}
     out = {"target": op.target, "kind": op.kind, "id": op.id, "action": op.action, "status": op.status,
            "changes": changes}
@@ -61,7 +62,7 @@ def target_status(mode: str, inventory: dict, ops: list[Op], authoritative: bool
 
 
 def build(mode, started, finished, digest: str, targets: list[dict], ops: list[Op], rules: list[dict] = (),
-          violations: list[dict] = ()) -> dict:
+          violations: list[dict] = (), credentials: list[dict] = ()) -> dict:
     counts = Counter(o.action for o in ops)
     statuses = Counter(o.status for o in ops)
     return {
@@ -86,6 +87,7 @@ def build(mode, started, finished, digest: str, targets: list[dict], ops: list[O
         "operations": [_op(o) for o in ops if o.action != IGNORE],  # Exclusions nur gezählt (§5.2)
         "rules": list(rules),
         "violations": list(violations),
+        "credentials": list(credentials),  # Alter je Credential mit maxAge, nie Werte
         "secretsIncluded": False,
     }
 
@@ -147,6 +149,9 @@ def render_human(report: dict) -> str:
                 lines.append(f"  RULE {r['rule']} not fully evaluated: {r['reason']}")
         lines += [f"  VIOLATION [{v['severity']}] {v['rule']} {v['kind']}/{v['id']}: {v['message']}"
                   for v in report["violations"] if v["target"] == t["targetId"]]
+    for c in report.get("credentials", []):
+        age = "unknown" if c["ageDays"] is None else f"{c['ageDays']}d"
+        lines.append(f"\ncredential {c['credential']}: age {age}, maxAge {c['maxAge']} ({c['status']})")
     s = report["summary"]
     counts = " ".join(f"{a}={n}" for a, n in s["actions"].items() if n)
     lines.append(f"\nsummary: {counts or 'nothing'}; actionable={s['actionableDrift']} "

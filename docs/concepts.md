@@ -52,6 +52,25 @@ Passwords never appear in the configuration; they live in a **credential provide
 
 Secrets never appear in plain text in reports, logs or error messages.
 
+### Password age and rotation
+
+A credential can declare `maxAge` (e.g. `90d`). Ordivus keeps no state of its own: the age is the creation time of the **current version** of the secret as reported by the provider – for OpenBao KV v2 the `created_time` in the metadata. Only providers with such a trustworthy timestamp support `maxAge` (today `openbao-kv-v2`).
+
+- `plan`/`drift` only read the metadata. An age above `maxAge` (strictly greater) gives `ROTATE_SECRET` on the credential and `SET_PASSWORD` on every existing user of it; this is actionable drift (`drift --fail-on actionable` exits with 10). The report lists age and `maxAge` per credential.
+- If the age cannot be determined (metadata not readable, e.g. HTTP 403, or no creation time), the credential is `UNKNOWN` – never "fresh" – and nothing is rotated.
+- `apply` rotates only if the operator policy allows password resets (`allowPasswordReset`, default `true`); otherwise both operations are `BLOCKED` and exit code 11.
+- A secret is rotated only if **every** declared user of the credential receives the new password in the same run. `apply` therefore plans all targets before it executes anything. If one user cannot receive it (its operation is `BLOCKED` or `UNKNOWN`, the inventory of its kind is incomplete, its target is unreachable, or its target is not part of the run because of `--target`), `ROTATE_SECRET` and all its `SET_PASSWORD` operations become `BLOCKED` with a reason naming that user, and the secret stays unchanged. `plan` shows the same result.
+
+Order in `apply`, chosen so that every interruption can be recovered by the next run:
+
+1. Generate a new password (same generator as for new secrets) and write it as a **new version** with check-and-set on the version the plan observed. If another run changed the secret in between, the write is rejected: `ROTATE_SECRET` and all its `SET_PASSWORD` operations get status `conflict` (exit code 14) and **no** password is set on any target. Run `plan` again.
+2. Set the new password on every user that uses the credential – in all targets of the run. The secret is rotated once per run; every target reports `ROTATE_SECRET`, later ones with the reason `rotated earlier in this run`. If the rotation fails, later targets do not try again.
+3. Verify (login or hash comparison, depending on the adapter).
+
+If step 2 fails after step 1 (target unreachable, run aborted), the store already holds the new value while the user still has the old one; the run ends with exit code 14. The next run sees a fresh secret (no second rotation) and the mismatch: with `passwordPolicy: verify` the check fails and `apply` sets the password; with `enforce`, `apply` sets it anyway. That is why `maxAge` cannot be combined with `set-on-create` (configuration error). Until then, clients that already read the new secret cannot log in; clients with the old value keep working.
+
+Rotation replaces the password of a single user in place; running clients with the old password lose access until they read the new secret. Dual-user schemes are not supported.
+
 ## Two kinds of policies
 
 - **Operator policy** (`--policy file.yaml`): managed separately by your platform or security team. It defines what is permitted at all: which targets, whether `authoritative`, whether deleting, whether password resets and whether the configuration may grant privileged permissions (`allowPrivilegedGrants`, default no). The configuration can never grant more permissions than the operator policy allows.
@@ -67,6 +86,6 @@ Ordivus is not a permanently running service. Your pipeline, your GitOps tool or
 
 Adapters whose target system offers its own lock (e.g. PostgreSQL advisory locks, MySQL `GET_LOCK`) lock during `apply`. For systems without a locking mechanism, avoid parallel `apply` runs against the same target by organizational means.
 
-Before writing anything, `apply` connects to every target whose adapter supports locking and acquires all locks; each lock is released when its target is done. If any lock is held by another `apply`, no target is written: that target fails with exit code 13, all other targets are reported with target status `skipped` and the reason.
+`apply` first connects to and plans every target, keeping the connections open, and only then executes target by target. Before writing anything, it connects to every target whose adapter supports locking and acquires all locks; each lock is released when its target is done. If any lock is held by another `apply`, no target is written: that target fails with exit code 13, all other targets are reported with target status `skipped` and the reason.
 
 Right before a `DELETE` or `SET_PASSWORD`, `apply` reads the object again. If it no longer matches what the plan saw (gone, now protected, or for `DELETE` changed attributes or an incomplete inventory), the operation is not executed and reported with status `conflict`; the target becomes `partial` (exit code 14). Run `plan` again to see the new state.

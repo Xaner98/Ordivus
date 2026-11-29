@@ -7,6 +7,7 @@ nur `apply` erzeugt Secrets und ruft `Adapter.apply`.
 import fnmatch
 import heapq
 import logging
+import re
 from collections import Counter, defaultdict
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
@@ -23,6 +24,7 @@ from ordivus.adapters.base import (
     FORBIDDEN,
     IGNORE,
     NOOP,
+    ROTATE_SECRET,
     SET_PASSWORD,
     UNDESIRABLE,
     UNKNOWN,
@@ -55,9 +57,11 @@ from ordivus.credentials.base import UNKNOWN as CRED_UNKNOWN
 
 log = logging.getLogger("ordivus")
 MODES = ("plan", "drift", "apply")
-MUTATING = (CREATE_SECRET, CREATE, UPDATE, DELETE, SET_PASSWORD)
+MUTATING = (CREATE_SECRET, ROTATE_SECRET, CREATE, UPDATE, DELETE, SET_PASSWORD)
 PASSWORD_POLICIES = ("verify", "enforce", "set-on-create")
 MAX_LENGTH = 1024  # Obergrenze für generierte Passwörter
+DURATION = re.compile(r"([1-9][0-9]*)([smhd])")
+UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
 @dataclass
@@ -85,6 +89,10 @@ class Model:
     credentials: dict[str, Credential]
     providers: dict[str, CredentialProvider]
     known: list[Secret] = field(default_factory=list)  # alle in diesem Lauf gelesenen Secrets (Scrubbing)
+    ages: dict[str, dict] = field(default_factory=dict)  # Credential mit maxAge -> Alter beim ersten Blick (Report)
+    versions: dict[str, int] = field(default_factory=dict)  # geplante Rotation -> zuerst beobachtete Version (CAS)
+    rotated: dict[str, Secret] = field(default_factory=dict)  # in diesem Lauf rotiert (ein Mal für alle Targets)
+    lost: dict[str, tuple[str, str]] = field(default_factory=dict)  # Rotation gescheitert -> (Status, Grund)
 
 
 # --- Validierung ------------------------------------------------------------------------------
@@ -146,10 +154,30 @@ def _check_policy(spec: dict, target: Target, where: str) -> list[str]:
     return errors
 
 
+def duration(value) -> int | None:
+    """``90d``/``12h``/``30m``/``45s`` in Sekunden; None, wenn ungültig (YAML-Zahlen sind ungültig)."""
+    match = DURATION.fullmatch(value) if isinstance(value, str) else None
+    return int(match[1]) * UNITS[match[2]] if match else None
+
+
+def _human(seconds: float) -> str:
+    """Alter in der größten passenden Einheit (abgerundet), gleiche Schreibweise wie maxAge."""
+    unit = next(u for u in "dhms" if seconds >= UNITS[u] or u == "s")
+    return f"{max(0, int(seconds // UNITS[unit]))}{unit}"
+
+
 def _check_credential(spec: dict, providers: dict, where: str) -> list[str]:
-    errors = _unknown(spec, {"providerRef", "path", "lifecycle"}, where)
-    if _ref(spec.get("providerRef")) not in providers:
+    """``providers``: Name -> Provider-Klasse (None bei ungültigem Typ)."""
+    errors = _unknown(spec, {"providerRef", "path", "lifecycle", "maxAge"}, where)
+    ref = _ref(spec.get("providerRef"))
+    if ref not in providers:
         errors.append(f"{where}: unknown providerRef {spec.get('providerRef')!r}")
+    if "maxAge" in spec:
+        if duration(spec["maxAge"]) is None:
+            errors.append(f"{where}: spec.maxAge must be a duration like '90d', '12h', '30m' or '45s'")
+        elif providers.get(ref) is not None and not providers[ref].reports_age:
+            errors.append(f"{where}: spec.maxAge needs a provider that reports the secret's creation time "
+                          f"(openbao-kv-v2); provider {ref!r} ({providers[ref].type}) does not")
     if not isinstance(spec.get("path"), str) or not spec.get("path"):
         errors.append(f"{where}: spec.path must be a non-empty string")
     lifecycle = spec.get("lifecycle", {})
@@ -183,9 +211,10 @@ def prepare(docs: list[Document]) -> Model:
     def where(doc):
         return f"{doc.path}:{doc.line}"
 
-    providers, provider_docs = {}, {d.name for d in by_kind["CredentialProvider"]}
+    providers = {}
+    provider_docs = {d.name: PROVIDERS.get(_ref(spec(d).get("type"))) for d in by_kind["CredentialProvider"]}
     for doc in by_kind["CredentialProvider"]:
-        cls = PROVIDERS.get(_ref(spec(doc).get("type")))
+        cls = provider_docs[doc.name]
         if cls is None:
             errors.append(f"{where(doc)}: spec.type must be one of {sorted(PROVIDERS)}")
             continue
@@ -194,8 +223,9 @@ def prepare(docs: list[Document]) -> Model:
         if not problems:
             providers[doc.name] = cls(spec(doc))
 
-    credentials = {}
+    credentials, cred_where = {}, {}
     for doc in by_kind["Credential"]:
+        cred_where[doc.name] = where(doc)
         problems = _check_credential(spec(doc), provider_docs, where(doc))
         errors += problems
         credentials[doc.name] = Credential(doc.name, spec(doc), providers.get(_ref(spec(doc).get("providerRef"))))
@@ -295,6 +325,23 @@ def prepare(docs: list[Document]) -> Model:
             errors += [f"{target_where[name]}: target {name!r}: {p}"
                        for p in target.adapter.validate_target(target.spec, target.desired)]
 
+    # maxAge: Alter wird nur an Ressourcen mit spec.credentials geprüft; set-on-create heilte eine
+    # abgebrochene Rotation (neues Secret, altes Passwort am Ziel) nie
+    users = defaultdict(list)
+    for target in targets.values():
+        for r in target.desired:
+            if _ref(r.password_ref):
+                users[r.password_ref].append(target.password_policy.get((r.kind, r.id)))
+    for name, cred in credentials.items():
+        if "maxAge" not in cred.spec:
+            continue
+        if not users[name]:
+            errors.append(f"{cred_where[name]}: spec.maxAge requires the credential to be used in a resource's "
+                          "spec.credentials")
+        if "set-on-create" in users[name]:
+            errors.append(f"{cred_where[name]}: spec.maxAge cannot be combined with passwordPolicy 'set-on-create' "
+                          "(an interrupted rotation would never be repaired); use 'verify' or 'enforce'")
+
     if errors:
         raise ConfigError(errors)
     return Model(targets, credentials, providers)
@@ -352,6 +399,7 @@ def _password_ops(target: Target, session, op: Op, model: Model, policy: Operato
             value = _read(cred, model.known)
         except (AdapterError, CredentialError) as e:
             state = State(CRED_UNKNOWN, f"{type(e).__name__}: {e}")
+    rotate = "maxAge" in cred.spec and _age_ops(target, cred, state, out, model, policy)
     if state in (CRED_UNKNOWN, CONFLICT):  # conflict: nur manuell lösbar → BLOCKED statt UNKNOWN
         reason = state.reason or f"credential state {state}"
         cop = Op(target.name, "Credential", cred.name, UNKNOWN, reason=reason)
@@ -364,7 +412,11 @@ def _password_ops(target: Target, session, op: Op, model: Model, policy: Operato
     if state == ABSENT:  # D-023: Secret fehlt → anlegen und am bestehenden User durchsetzen
         out.append(Op(target.name, "Credential", cred.name, CREATE_SECRET, reason=state.reason))
         reset = op.observed is not None
-    elif op.observed is None or password_policy == "set-on-create":
+    elif op.observed is None:
+        reset = False
+    elif rotate:  # neuer Wert muss an jedem bestehenden User gesetzt werden, Prüfen spart nur einen Fehlversuch
+        reset = True
+    elif password_policy == "set-on-create":
         reset = False
     elif password_policy == "enforce":
         reset = True
@@ -384,6 +436,34 @@ def _password_ops(target: Target, session, op: Op, model: Model, policy: Operato
             p.action, p.status, p.reason = BLOCKED, "denied", "password reset not permitted by operator policy"
         out.append(p)
     return out
+
+
+def _age_ops(target: Target, cred: Credential, state: State, out: list[Op], model: Model,
+             policy: OperatorPolicy) -> bool:
+    """maxAge gegen die Erstellzeit der aktuellen Version; True = Rotation geplant (auch wenn verweigert)."""
+    max_age = cred.spec["maxAge"]
+    created = state.created if state == PRESENT else None
+    age = (datetime.now(UTC) - created).total_seconds() if created else None
+    model.ages.setdefault(cred.name, {"credential": cred.name, "maxAge": max_age,
+                                      "ageDays": None if age is None else max(0, int(age // 86400)),
+                                      "status": str(state) if state != PRESENT else "unknown" if age is None else
+                                      "expired" if age > duration(max_age) else "ok"})
+    if state != PRESENT:  # absent: CREATE_SECRET; unknown/conflict meldet _password_ops
+        return False
+    if age is None:  # unbekannt bleibt unbekannt, nie "frisch"
+        out.append(Op(target.name, "Credential", cred.name, UNKNOWN, reason="secret age unknown: provider "
+                      "reported no creation time for the current version"))
+        return False
+    if age <= duration(max_age):
+        return False
+    rot = Op(target.name, "Credential", cred.name, ROTATE_SECRET,
+             reason=f"age {_human(age)} exceeds maxAge {max_age}")
+    if not policy.allowPasswordReset:  # Rotation heißt Passwort-Reset an jedem Nutzer des Secrets
+        rot.action, rot.status = BLOCKED, "denied"
+        rot.reason += "; password reset not permitted by operator policy"
+    model.versions.setdefault(cred.name, state.version)  # später andere Version: CAS schlägt fehl → conflict
+    out.append(rot)
+    return True
 
 
 def reconcile(target: Target, found: dict[str, Discovery], model: Model, policy: OperatorPolicy,
@@ -570,6 +650,36 @@ def _execute(target: Target, session, ops: list[Op], model: Model) -> None:
                     cred.spec, generate(gen.get("length", 32), gen.get("alphabet", "alphanumeric"))), model.known)
                 op.status = "succeeded" if _state(cred) == PRESENT else "unverified"
                 continue
+            if op.action == ROTATE_SECRET:  # zuerst das Secret (CAS), dann die Ziele: Abbruch danach heilt verify
+                if op.id in model.rotated:  # ein früheres Target dieses Laufs hat schon rotiert
+                    created[op.id], op.status = model.rotated[op.id], "succeeded"
+                    op.reason = "rotated earlier in this run"
+                    continue
+                if op.id in model.lost:
+                    op.status, op.reason = model.lost[op.id]
+                    continue
+                # bis zum bestätigten Write gilt die Rotation als gescheitert (auch bei Exception)
+                model.lost[op.id] = ("skipped", "rotation failed earlier in this run")
+                cred = model.credentials[op.id]
+                gen = cred.spec.get("lifecycle", {}).get("generator", {})
+                value = _nonempty(cred, generate(gen.get("length", 32), gen.get("alphabet", "alphanumeric")),
+                                  model.known)
+                if not cred.provider.rotate(cred.spec, value, model.versions[op.id]):
+                    model.lost[op.id] = ("conflict", "secret changed since plan (check-and-set lost); "
+                                                     "no password set on any target")
+                    op.status, op.reason = model.lost[op.id]
+                    continue
+                del model.lost[op.id]
+                created[op.id] = model.rotated[op.id] = value
+                try:
+                    op.status = "succeeded" if _read(cred, model.known).reveal() == value.reveal() else "unverified"
+                except (AdapterError, CredentialError):  # geschrieben, aber nicht zurücklesbar: weiter mit dem Wert
+                    op.status = "unverified"
+                continue
+            if op.action == SET_PASSWORD and op.desired.password_ref in model.lost:
+                status, why = model.lost[op.desired.password_ref]
+                op.status, op.reason = status, f"rotation of credential {op.desired.password_ref!r}: {why}"
+                continue
             if op.action in (DELETE, SET_PASSWORD) and op.kind not in fresh:
                 fresh[op.kind] = _discover(target, session, op.kind)
             if op.action in (DELETE, SET_PASSWORD) and (reason := _conflict(fresh[op.kind], op)):
@@ -615,11 +725,12 @@ def _open(target: Target, model: Model, write: bool) -> tuple[ExitStack, object,
         return stack, None, e, stage == "lock"
 
 
-def _run_target(mode: str, target: Target, model: Model, policy: OperatorPolicy,
-                opened=None) -> tuple[dict, list[Op], tuple[list, list]]:
-    """``opened``: Ergebnis von ``_open`` aus der Lock-Vorphase, sonst wird hier verbunden.
+def _run_target(mode: str, target: Target, model: Model, policy: OperatorPolicy, opened=None):
+    """Generator; Ergebnis ``(info, ops, checked)`` als Rückgabewert (siehe ``_advance``).
 
-    Regeln werden gegen die Discovery vor allen Änderungen ausgewertet (auch in apply)."""
+    In apply hält er nach dem Planen an (``yield``, Verbindung bleibt offen), bis alle Targets geplant und
+    Rotationen entschieden sind. ``opened``: Ergebnis von ``_open`` aus der Lock-Vorphase, sonst wird hier
+    verbunden. Regeln werden gegen die Discovery vor allen Änderungen ausgewertet (auch in apply)."""
     info = {"targetId": target.name, "adapter": target.adapter.id, "inventory": {}, "status": "error"}
     if target.adapter.insecure_transport(target.spec):
         info["insecureTransport"] = True
@@ -639,6 +750,7 @@ def _run_target(mode: str, target: Target, model: Model, policy: OperatorPolicy,
             checked = rules.evaluate(target.name, target.rules, found)
             ops = reconcile(target, found, model, policy, session)
             if write:
+                yield info, ops, checked
                 _execute(target, session, ops, model)
     except Exception as e:  # auch Adapter-Bugs: dieses Target ist Fehler, die übrigen laufen weiter
         expected = isinstance(e, AdapterError | CredentialError)
@@ -653,6 +765,46 @@ def _run_target(mode: str, target: Target, model: Model, policy: OperatorPolicy,
     info["status"] = report.target_status(mode, info["inventory"], ops,
                                           (target.policy or {}).get("mode") == "authoritative")
     return info, ops, checked
+
+
+def _advance(gen) -> tuple[bool, tuple]:
+    """(fertig, (info, ops, checked)) des nächsten Schritts von ``_run_target``."""
+    try:
+        return False, next(gen)
+    except StopIteration as stop:
+        return True, stop.value
+
+
+def _guard_rotations(model: Model, planned: dict[str, tuple[dict, list[Op]]]) -> None:
+    """Rotation nur, wenn jeder Nutzer des Credentials (alle Targets, auch nicht gewählte) das neue Passwort
+    in diesem Lauf erhält; sonst ROTATE_SECRET und dessen SET_PASSWORD BLOCKED (sonst ausgesperrt)."""
+    all_ops = [o for _, target_ops in planned.values() for o in target_ops]
+    rotating = {o.id for o in all_ops if o.action == ROTATE_SECRET and o.status == "planned"}
+    for cred in sorted(rotating):
+        why = None
+        for target in sorted(model.targets.values(), key=lambda t: t.name):
+            for r in target.desired:
+                if r.password_ref != cred or why:
+                    continue
+                where = f"{r.kind}/{r.id} on target {target.name!r}"
+                info, target_ops = planned.get(target.name, ({}, []))
+                inventory = info.get("inventory", {}).get(r.kind, {}).get("status")
+                own = [o for o in target_ops if (o.kind, o.id) == (r.kind, r.id)]
+                if target.name not in planned:
+                    why = f"{where}: target not in this run"
+                elif inventory != COMPLETE:
+                    why = f"{where}: {info.get('reason') or 'discovery ' + (inventory or 'not run')}"
+                elif not any(o.action in (SET_PASSWORD, CREATE) and o.status == "planned" for o in own):
+                    state = ", ".join(f"{o.action} {o.status or ''} {o.reason}".strip() for o in own)
+                    why = f"{where}: cannot receive the new password ({state or 'no operation'})"
+        if why is None:
+            continue
+        for o in all_ops:
+            if o.action == ROTATE_SECRET and o.id == cred or \
+                    o.action == SET_PASSWORD and o.desired.password_ref == cred and o.status == "planned":
+                o.action, o.status = BLOCKED, "skipped"
+                o.reason = f"rotation of credential {cred!r} blocked: not every user can receive the new " \
+                           f"password ({why})"
 
 
 def preflight(mode: str, model: Model, policy: OperatorPolicy, only: list[str] | None) -> list[str]:
@@ -699,28 +851,35 @@ def run(mode: str, docs: list[Document], policy: OperatorPolicy | None = None,
     targets, ops, results, violations, scrub = [], [], [], [], _ScrubFilter(model.known)
     log.addFilter(scrub)
     opened = {}  # apply: alle sperrbaren Targets vorab verbinden und sperren, bevor irgendwo geschrieben wird
+    gens = {}
     try:
         if mode == "apply":
             opened = {n: _open(model.targets[n], model, True) for n in names
                       if type(model.targets[n].adapter).lock is not Adapter.lock}
         held = [n for n, o in opened.items() if o[3]]  # Lock hält ein anderer apply
+        steps = {}  # Phase 1: alle Targets planen (apply: Generator wartet vor dem Ausführen)
         for name in names:
             if held and name not in held:
-                targets.append({"targetId": name, "adapter": model.targets[name].adapter.id, "inventory": {},
-                                "status": "skipped", "reason": "not run: lock on target(s) "
-                                f"{', '.join(map(repr, held))} is held by another apply"})
-                checked = rules.evaluate(name, model.targets[name].rules, None, "target skipped")
+                steps[name] = (True, ({"targetId": name, "adapter": model.targets[name].adapter.id,
+                                       "inventory": {}, "status": "skipped", "reason": "not run: lock on target(s) "
+                                       f"{', '.join(map(repr, held))} is held by another apply"}, [],
+                                      rules.evaluate(name, model.targets[name].rules, None, "target skipped")))
             else:
-                info, target_ops, checked = _run_target(mode, model.targets[name], model, policy,
-                                                        opened.pop(name, None))
-                targets.append(info)
-                ops += target_ops
+                gens[name] = _run_target(mode, model.targets[name], model, policy, opened.pop(name, None))
+                steps[name] = _advance(gens[name])
+        _guard_rotations(model, {n: (r[0], r[1]) for n, (_, r) in steps.items()})
+        for name in names:  # Phase 2: ausführen, Target für Target
+            done, (info, target_ops, checked) = steps[name] if steps[name][0] else _advance(gens[name])
+            targets.append(info)
+            ops += target_ops
             results += checked[0]
             violations += checked[1]
     finally:
+        for gen in gens.values():  # abgebrochener Lauf: offene Verbindungen/Sperren freigeben
+            gen.close()
         for stack, *_ in opened.values():  # übersprungene Targets: Sperre und Verbindung sofort freigeben
             with suppress(Exception):
                 stack.close()
         log.removeFilter(scrub)
-    return _scrub_all(report.build(mode, started, datetime.now(UTC), digest, targets, ops, results, violations),
-                      model.known)
+    return _scrub_all(report.build(mode, started, datetime.now(UTC), digest, targets, ops, results, violations,
+                                   [model.ages[n] for n in sorted(model.ages)]), model.known)
