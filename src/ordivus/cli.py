@@ -12,7 +12,7 @@ from collections import Counter
 from enum import IntEnum
 from importlib.metadata import version
 
-from ordivus.core import config, engine, export, policy, report
+from ordivus.core import config, engine, export, policy, render, report
 
 
 class ExitCode(IntEnum):
@@ -108,6 +108,32 @@ def _export(args) -> ExitCode:
     return code
 
 
+def _render(args) -> ExitCode:
+    try:
+        if args.report == "-":
+            text = sys.stdin.read()
+        else:
+            with open(args.report, encoding="utf-8") as f:
+                text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"cannot read report {args.report}: {getattr(e, 'strerror', None) or type(e).__name__}", file=sys.stderr)
+        return ExitCode.USAGE
+    try:
+        text = render.FORMATS[args.to](render.load(text)) + "\n"
+    except render.ReportError as e:
+        print(f"{args.report}: {e}", file=sys.stderr)
+        return ExitCode.USAGE
+    except (KeyError, TypeError, ValueError, AttributeError) as e:  # Form passt nicht zum Report-Schema
+        print(f"{args.report}: malformed report ({type(e).__name__})", file=sys.stderr)
+        return ExitCode.USAGE
+    if not args.output:
+        sys.stdout.write(text)
+    elif error := _write_private(args.output, text):
+        print(f"cannot write {args.output}: {error}", file=sys.stderr)
+        return ExitCode.INTERNAL
+    return ExitCode.OK
+
+
 def _write_private(path: str, text: str) -> str | None:
     """Report mit 0600 schreiben; kein Symlink, und eine vorhandene Datei nur, wenn sie eine reguläre Datei
     des aktuellen Nutzers ist (der Report kann Rechte- und Inventardetails enthalten). Fehlertext oder None."""
@@ -155,6 +181,11 @@ def _parser() -> argparse.ArgumentParser:
     exp.add_argument("--target", action="append", help="only this target (repeatable)")
     exp.add_argument("--kind", action="append", help="only this resource kind (repeatable)")
     exp.set_defaults(handler=_export)
+    ren = commands.add_parser("render", help="convert a JSON report into another format")
+    ren.add_argument("report", help="JSON report file (- for stdin)")
+    ren.add_argument("--to", required=True, choices=list(render.FORMATS))
+    ren.add_argument("-o", "--output", help="write to FILE instead of stdout")
+    ren.set_defaults(handler=_render)
     return parser
 
 

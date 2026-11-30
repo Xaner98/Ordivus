@@ -9,7 +9,8 @@ src/ordivus/
 │   ├── config.py        # load YAML/JSON (YAML 1.2), digest
 │   ├── engine.py        # desired model, discovery, comparison, execution
 │   ├── policy.py        # operator policy
-│   └── report.py        # JSON/text report
+│   ├── report.py        # JSON/text report
+│   └── render.py        # converts a JSON report (markdown, html, junit, sarif, prometheus)
 ├── adapters/            # one module per target system, contract in base.py
 └── credentials/         # credential providers (file, env, openbao-kv-v2)
 charts/ordivus/          # Helm chart

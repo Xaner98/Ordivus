@@ -97,6 +97,8 @@ ORDIVUS_KUBE_CONTEXT=prod scripts/run-job.sh apply platform-config-apply my-rele
 | `ORDIVUS_ALLOW_CONCURRENT` | unset | `1` skips the check for an active apply job |
 | `KUBECTL` | `kubectl` | Path to kubectl |
 
+To turn `reports/<mode>.json` into a JUnit report, a Markdown summary or Prometheus metrics, use `ordivus render` (see [Report formats](reports.md#ci-usage)), e.g. `ordivus render reports/drift.json --to junit -o reports/junit.xml`.
+
 Before starting, the script deletes `<mode>.json` and `<mode>.log` from a previous run. The report is stored only if the log contains **exactly one** report line: with `jq`, a line that is valid JSON with `"type":"report"` and `schemaVersion`; without `jq`, a line that starts exactly with `{"type":"report","schemaVersion":"…",` and ends with `}` (engine logs never have this form; an application log line of exactly this form would be counted); otherwise the script reports this and exits with 1, unless the container has already exited with an error exit code anyway (which is preserved). Logs, report and exit code come from the job's most recent pod; if Kubernetes reports the job as `Failed` but the container exited with 0, the script exits with 1.
 
 If the job ends without a container exit code (e.g. `activeDeadlineSeconds` exceeded, image not pullable), the script exits with 1. On abort (SIGINT/SIGTERM), it collects the logs so far and deletes the job; Ordivus then receives SIGTERM.
